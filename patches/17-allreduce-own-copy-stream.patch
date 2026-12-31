@@ -1,0 +1,91 @@
+diff --git a/ggml/src/ggml-cuda/allreduce.cu b/ggml/src/ggml-cuda/allreduce.cu
+index ac81ed81a..c6f576b43 100644
+--- a/ggml/src/ggml-cuda/allreduce.cu
++++ b/ggml/src/ggml-cuda/allreduce.cu
+@@ -323,6 +323,10 @@ struct ggml_cuda_ar_pipeline {
+     ggml_cuda_ar_host_mapping host_large[GGML_CUDA_MAX_DEVICES]; // pinned staging (copy-engine)
+     char *                    dev_tmp[GGML_CUDA_MAX_DEVICES];    // device scratch for copy-engine path
+     cudaStream_t             streams[GGML_CUDA_MAX_DEVICES];   // non-blocking
++    // copy-engine path: own stream for the H2D of the peer data, so that it does not queue behind the D2H of the
++    // device (which waits for its compute): on a narrow PCIe link (x4) the two directions then overlap.
++    // GGML_CUDA_AR_H2D_STREAM=0 puts both on streams[] again.
++    cudaStream_t             streams_h2d[GGML_CUDA_MAX_DEVICES];
+     ggml_cuda_ar_event_slot  ev_pool[GGML_CUDA_MAX_DEVICES][GGML_CUDA_AR_POOL_SIZE];
+ 
+     // Copy-engine: per-device "I finished reading my peer's host_large"
+@@ -457,6 +461,16 @@ ggml_cuda_ar_pipeline * ggml_cuda_ar_pipeline_init(const int * devices, size_t n
+             return nullptr;
+         }
+         p->streams[i] = stream;
++        p->streams_h2d[i] = stream;
++        if (ggml_cuda_ar_env_u64("GGML_CUDA_AR_H2D_STREAM", 1) != 0) {
++            cudaStream_t stream_h2d = nullptr;
++            if (cudaStreamCreateWithFlags(&stream_h2d, cudaStreamNonBlocking) != cudaSuccess) {
++                GGML_LOG_ERROR("%s: cudaStreamCreateWithFlags (H2D) failed for device %d\n", __func__, p->devices[i]);
++                ggml_cuda_ar_pipeline_free(p);
++                return nullptr;
++            }
++            p->streams_h2d[i] = stream_h2d;
++        }
+ 
+         for (int s = 0; s < GGML_CUDA_AR_POOL_SIZE; ++s) {
+             bool ok =
+@@ -557,6 +571,9 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
+         if (p->streams[i]) {
+             ggml_cuda_set_device(p->devices[i]);
+             CUDA_CHECK(cudaStreamSynchronize(p->streams[i]));
++            if (p->streams_h2d[i] && p->streams_h2d[i] != p->streams[i]) {
++                CUDA_CHECK(cudaStreamSynchronize(p->streams_h2d[i]));
++            }
+         }
+     }
+ 
+@@ -586,6 +603,9 @@ void ggml_cuda_ar_pipeline_free(ggml_cuda_ar_pipeline * p) {
+         }
+         if (p->streams[i]) {
+             ggml_cuda_set_device(p->devices[i]);
++            if (p->streams_h2d[i] && p->streams_h2d[i] != p->streams[i]) {
++                CUDA_CHECK(cudaStreamDestroy(p->streams_h2d[i]));
++            }
+             CUDA_CHECK(cudaStreamDestroy(p->streams[i]));
+         }
+     }
+@@ -673,7 +693,7 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
+         // finish reading dev_tmp before our H2D overwrites it.  No-op on the
+         // first copy_impl call.
+         if (p->dev_tmp_kernel_done_valid) {
+-            CUDA_CHECK(cudaStreamWaitEvent(p->streams[i], p->dev_tmp_kernel_done[i]));
++            CUDA_CHECK(cudaStreamWaitEvent(p->streams_h2d[i], p->dev_tmp_kernel_done[i]));
+         }
+ 
+         for (size_t c = 0; c < copy_chunks; ++c) {
+@@ -681,20 +701,25 @@ static bool ggml_cuda_ar_allreduce_copy_impl(
+             const size_t this_bytes = (nbytes - offset) < chunk_bytes ?
+                 (nbytes - offset) : chunk_bytes;
+ 
+-            CUDA_CHECK(cudaStreamWaitEvent(p->streams[i], p->ev_pool[peer][slot].cpy[c]));
++            CUDA_CHECK(cudaStreamWaitEvent(p->streams_h2d[i], p->ev_pool[peer][slot].cpy[c]));
+             CUDA_CHECK(cudaMemcpyAsync(
+                 p->dev_tmp[i] + offset, p->host_large[peer].host + offset, this_bytes,
+-                cudaMemcpyHostToDevice, p->streams[i]));
++                cudaMemcpyHostToDevice, p->streams_h2d[i]));
+         }
+ 
+         // Mark our reads of host_large[peer] complete so peer's next AR can
+         // safely overwrite it.
+-        CUDA_CHECK(cudaEventRecord(p->host_large_read_done[i], p->streams[i]));
++        CUDA_CHECK(cudaEventRecord(p->host_large_read_done[i], p->streams_h2d[i]));
+ 
+         // Hand off from AR stream (copy engine) to compute stream: compute
+         // stream waits for all H2Ds to finish, then runs the add_kernel.
+-        CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].h2d, p->streams[i]));
++        CUDA_CHECK(cudaEventRecord(p->ev_pool[i][slot].h2d, p->streams_h2d[i]));
+         CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx[i]->stream(), p->ev_pool[i][slot].h2d));
++        if (p->streams_h2d[i] != p->streams[i]) {
++            // the H2D no longer queues behind the D2H of this device: the add (and whatever the compute stream
++            // does next with src_buf / dst_buf) must wait for the last D2H chunk itself
++            CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx[i]->stream(), p->ev_pool[i][slot].cpy[copy_chunks - 1]));
++        }
+ 
+         const int block_size = 256;
+         int n_blocks = (int) ((ne + block_size - 1) / block_size);
