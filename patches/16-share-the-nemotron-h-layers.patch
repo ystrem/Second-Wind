@@ -1,0 +1,236 @@
+diff --git a/ggml/src/ggml-backend-meta.cpp b/ggml/src/ggml-backend-meta.cpp
+index 024482330..65d8c72ad 100644
+--- a/ggml/src/ggml-backend-meta.cpp
++++ b/ggml/src/ggml-backend-meta.cpp
+@@ -10,6 +10,7 @@
+ #include <cmath>
+ #include <cstddef>
+ #include <cstdint>
++#include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+ #include <map>
+@@ -750,6 +751,11 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+ 
+     auto handle_view = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
+         const int axis = src_ss[0].axis;
++        if (tensor->src[0]->op == GGML_OP_SSM_SCAN && axis == GGML_BACKEND_SPLIT_AXIS_0) {
++            // ssm_scan split by heads: the result holds y {head_dim, n_head, n_tok, n_seqs} and then the states {d_state*d_inner, ...},
++            // each device has its heads of both, the offset of the states scales with the share of the device
++            return {tensor->view_offs == 0 ? GGML_BACKEND_SPLIT_AXIS_1 : GGML_BACKEND_SPLIT_AXIS_0, {0}, {1}, 1};
++        }
+         {
+             // Keep the split axis when strides match; reshape is ambiguous across singleton dimensions.
+             bool all_strides_the_same = true;
+@@ -923,6 +929,22 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+         return handle_generic(src_ss, /*scalar_only =*/ false);
+     };
+ 
++    auto handle_ssm_scan = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
++        // src: s {d_state, head_dim, n_head, slots}, x {head_dim, n_head, ..}, dt {n_head, ..}, A {1, n_head}, B and C {d_state, n_group, ..}, ids
++        if (src_ss[1].axis != GGML_BACKEND_SPLIT_AXIS_1) {
++            return handle_generic(src_ss, /*scalar_only =*/ true);
++        }
++        // split by heads, every device holds whole groups
++        GGML_ASSERT(src_ss[0].axis == GGML_BACKEND_SPLIT_AXIS_2);
++        GGML_ASSERT(src_ss[2].axis == GGML_BACKEND_SPLIT_AXIS_0);
++        GGML_ASSERT(src_ss[3].axis == GGML_BACKEND_SPLIT_AXIS_1);
++        GGML_ASSERT(src_ss[4].axis == GGML_BACKEND_SPLIT_AXIS_1);
++        GGML_ASSERT(src_ss[5].axis == GGML_BACKEND_SPLIT_AXIS_1);
++        GGML_ASSERT(src_ss[6].axis == GGML_BACKEND_SPLIT_AXIS_MIRRORED);
++        // y and the states one after the other, both by heads
++        return {GGML_BACKEND_SPLIT_AXIS_0, {0}, {1}, 1};
++    };
++
+     auto handle_gated_delta_net = [&](const std::vector<ggml_backend_meta_split_state> & src_ss) -> ggml_backend_meta_split_state {
+         // replay (src 6..9): the pending k, v and gates/betas are split by heads like k, v and g, n_rep is per seq
+         const bool replay = tensor->src[6] != nullptr;
+@@ -1209,7 +1231,9 @@ static struct ggml_backend_meta_split_state ggml_backend_meta_get_split_state(
+             case GGML_OP_SSM_CONV: {
+                 split_state = handle_ssm_conv(src_ss);
+             } break;
+-            case GGML_OP_SSM_SCAN:
++            case GGML_OP_SSM_SCAN: {
++                split_state = handle_ssm_scan(src_ss);
++            } break;
+             case GGML_OP_WIN_PART:
+             case GGML_OP_WIN_UNPART:
+             case GGML_OP_GET_REL_POS:
+@@ -2870,15 +2894,35 @@ static enum ggml_status ggml_backend_meta_graph_compute(ggml_backend_t backend,
+     };
+ 
+ 
++    // GGML_META_PROF=1: host time per graph in the compute calls of the devices and in the allreduce
++    static const bool meta_prof = getenv("GGML_META_PROF") != nullptr;
++    int64_t prof_t[4] = {0, 0, 0, 0}; // host time in the compute call of device 0, device 1, in the allreduce, in total
++    const int64_t prof_t0 = meta_prof ? ggml_time_us() : 0;
++    struct prof_print {
++        const int64_t * t; int64_t t0; size_t n; bool on;
++        ~prof_print() {
++            const int64_t total = on ? ggml_time_us() - t0 : 0;
++            if (on && total > 20000) {
++                fprintf(stderr, "meta prof: subgraphs %zu total %.1f ms, host in dev0 %.1f dev1 %.1f allreduce %.1f ms\n",
++                    n, total/1e3, t[0]/1e3, t[1]/1e3, t[2]/1e3);
++            }
++        }
++    } prof_printer = {prof_t, prof_t0, backend_ctx->n_subgraphs, meta_prof};
+     for (size_t i = 0; i < backend_ctx->n_subgraphs; i++) {
+         for (size_t j = 0; j < n_backends; j++) {
+             auto & bcj = backend_ctx->backend_configs[j];
++            const int64_t t1 = meta_prof ? ggml_time_us() : 0;
+             const ggml_status status = ggml_backend_graph_compute_async(bcj.backend, bcj.cgraphs[i].cgraph_main);
++            if (meta_prof) {
++                prof_t[j < 2 ? j : 1] += ggml_time_us() - t1;
++            }
+             if (status != GGML_STATUS_SUCCESS) {
+                 return status;
+             }
+         }
+ 
++        const int64_t prof_t2 = meta_prof ? ggml_time_us() : 0;
++        struct prof_ar { int64_t * t; int64_t t0; bool on; ~prof_ar() { if (on) { *t += ggml_time_us() - t0; } } } prof_ar_guard = {&prof_t[2], prof_t2, meta_prof};
+         if (n_backends > 1 && i < backend_ctx->n_subgraphs - 1) {
+             bool backend_allreduce_success = false;
+             if (backend_ctx->comm_ctx) {
+diff --git a/src/llama-arch.cpp b/src/llama-arch.cpp
+index d6bde6fa1..627d0042a 100644
+--- a/src/llama-arch.cpp
++++ b/src/llama-arch.cpp
+@@ -1635,7 +1635,6 @@ bool llm_arch_supports_sm_tensor(const llm_arch & arch) {
+         case LLM_ARCH_T5:
+         case LLM_ARCH_COHERE_ASR_V2:
+         case LLM_ARCH_NEMOTRON_H:
+-        case LLM_ARCH_NEMOTRON_H_MOE:
+         case LLM_ARCH_GRANITE_HYBRID:
+         case LLM_ARCH_MINIMAX_01:
+         case LLM_ARCH_MINIMAX_M2:
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index 5a6be0dd3..a650696c5 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -627,6 +627,52 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+     };
+ 
+     auto get_tensor_config = [&]() -> tensor_config {
++        if (ud->model->arch == LLM_ARCH_NEMOTRON_H_MOE) {
++            // Nemotron-H MoE (Cascade): the Mamba2 blocks stay whole on every device (ssm_scan and the grouped B/C
++            //     projections need all channels), the attention heads and the MoE FFN split as usual.
++            //     LLAMA_NEMOTRON_SPLIT: bit 0 = routed experts, bit 1 = shared expert, bit 2 = attention, bit 3 = output, bit 4 = Mamba2 (default 15)
++            static const int split = getenv("LLAMA_NEMOTRON_SPLIT") != nullptr ? atoi(getenv("LLAMA_NEMOTRON_SPLIT")) : 15;
++            static const std::regex pattern_ssm_any   ("blk\\.\\d*\\.ssm_.*");
++            static const std::regex pattern_attn_any  ("blk\\.\\d*\\.attn_(q|k|v|output)\\..*");
++            static const std::regex pattern_exps_any  ("blk\\.\\d*\\.ffn_(up|down|gate)_exps\\..*");
++            if (std::regex_match(tensor_name, pattern_ssm_any) || std::regex_match(tensor_name, pattern_r_cache) ||
++                    std::regex_match(tensor_name, pattern_s_cache)) {
++                // bit 4 = Mamba2: every device holds whole groups (their heads, their B/C projections and their states)
++                static const std::regex pattern_nh_axis_1("blk\\.\\d*\\.ssm_(in\\.weight|conv1d\\.weight|a|d|norm\\.weight)");
++                static const std::regex pattern_nh_axis_0("blk\\.\\d*\\.ssm_(conv1d\\.bias|dt\\.bias|out\\.weight)");
++                const bool is_cache = tensor_name.substr(0, 6) == "cache_";
++                const std::string name_out = is_cache ?
++                    "blk." + tensor_name.substr(tensor_name.find("_l", 6) + 2) + ".ssm_out.weight" :
++                    tensor_name.substr(0, tensor_name.find('.', 4)) + ".ssm_out.weight";
++                if ((split & 16) && ud->model->get_tensor(name_out.c_str()) != nullptr) {
++                    if (std::regex_match(tensor_name, pattern_nh_axis_1)) {
++                        return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ssm_out.weight");
++                    }
++                    if (std::regex_match(tensor_name, pattern_nh_axis_0) || is_cache) {
++                        return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ssm_out.weight");
++                    }
++                }
++                return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
++            }
++            if (!(split & 4) && (std::regex_match(tensor_name, pattern_attn_any) || std::regex_match(tensor_name, pattern_kv_cache))) {
++                return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
++            }
++            if (!(split & 1) && std::regex_match(tensor_name, pattern_exps_any)) {
++                return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
++            }
++            if (split & 2) {
++                if (std::regex_match(tensor_name, pattern_ffn_up_shexp_weight)) {
++                    return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_1, "ffn_down_shexp.weight");
++                }
++                if (std::regex_match(tensor_name, pattern_ffn_down_shexp_weight)) {
++                    return get_tensor_config_impl(GGML_BACKEND_SPLIT_AXIS_0, "ffn_down_shexp.weight");
++                }
++            }
++            if (!(split & 8) && (std::regex_match(tensor_name, pattern_output_weight) || std::regex_match(tensor_name, pattern_output_bias) ||
++                    tensor == ud->model->output)) {
++                return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
++            }
++        }
+         if (ud->model->arch == LLM_ARCH_HRM_TEXT || ud->model->arch == LLM_ARCH_METIS16) {
+             // aliased cache slots cannot satisfy the meta-split invariants, so replicate all tensors
+             return {GGML_BACKEND_SPLIT_AXIS_MIRRORED, tensor, 0, 0};
+@@ -792,6 +838,27 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+ 
+     // if a model has fused tensors they need to be separated into "segments", see the comments on ggml_backend_meta_split_state struct
+     auto get_split_segments = [&](int axis, uint32_t il) -> std::vector<std::pair<int64_t, uint32_t>> {
++        if (ud->model->arch == LLM_ARCH_NEMOTRON_H_MOE && hparams.is_recr(il)) {
++            // Mamba2: ssm_in holds z, x, B, C and dt one after the other, the conv x, B and C
++            static const std::regex pattern_nh_in  ("blk\\.\\d*\\.ssm_in\\.weight");
++            static const std::regex pattern_nh_conv("blk\\.\\d*\\.ssm_conv1d\\.(weight|bias)");
++            const int64_t d_inner = hparams.ssm_d_inner;
++            const int64_t d_bc    = hparams.ssm_n_group * hparams.ssm_d_state;
++            const int64_t n_conv  = hparams.ssm_d_conv - 1;
++            if (std::regex_match(tensor_name, pattern_nh_in)) {
++                GGML_ASSERT(tensor->ne[axis] == 2*d_inner + 2*d_bc + hparams.ssm_dt_rank);
++                return {{d_inner, 2}, {d_bc, 2}, {hparams.ssm_dt_rank, 1}};
++            }
++            if (std::regex_match(tensor_name, pattern_nh_conv)) {
++                GGML_ASSERT(tensor->ne[axis] == d_inner + 2*d_bc);
++                return {{d_inner, 1}, {d_bc, 2}};
++            }
++            if (std::regex_match(tensor_name, pattern_r_cache)) {
++                GGML_ASSERT(tensor->ne[axis] == n_conv*(d_inner + 2*d_bc));
++                return {{n_conv*d_inner, 1}, {n_conv*d_bc, 2}};
++            }
++            return {{tensor->ne[axis], 1}};
++        }
+         if (is_glm5_next && std::regex_match(tensor_name, pattern_r_cache)) {
+             // the conv state holds the q, k and v windows one after the other
+             const int64_t d_inner         = hparams.n_head(il) * hparams.n_embd_head_kda;
+@@ -927,6 +994,35 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+ 
+     auto get_split_granularity = [&](int64_t blck_size, uint32_t il, const std::vector<std::pair<int64_t, uint32_t>> & segments) -> std::vector<int64_t> {
+         // for better performance it may make sense to round up blck_size to a higher power of 2 so that more efficient kernels can be used
++        if (ud->model->arch == LLM_ARCH_NEMOTRON_H_MOE && hparams.is_recr(il) &&
++                (tensor_name.find(".ssm_") != std::string::npos || std::regex_match(tensor_name, pattern_r_cache) || std::regex_match(tensor_name, pattern_s_cache))) {
++            // Mamba2, each device holds whole groups: d_inner/n_group channels, n_head/n_group heads and d_state B/C values per group
++            const int64_t d_group = hparams.ssm_d_inner / hparams.ssm_n_group;
++            const int64_t n_hgrp  = hparams.ssm_dt_rank / hparams.ssm_n_group;
++            const int64_t d_state = hparams.ssm_d_state;
++            const int64_t n_conv  = hparams.ssm_d_conv - 1;
++            GGML_ASSERT(d_group % blck_size == 0 || tensor_name.find("ssm_out") == std::string::npos);
++            if (tensor_name.find("ssm_in.weight") != std::string::npos) {
++                return {d_group, d_state, n_hgrp};
++            }
++            if (tensor_name.find("ssm_conv1d") != std::string::npos) {
++                return {d_group, d_state};
++            }
++            if (std::regex_match(tensor_name, pattern_r_cache)) {
++                return {n_conv*d_group, n_conv*d_state};
++            }
++            if (std::regex_match(tensor_name, pattern_s_cache)) {
++                return {d_state*d_group};
++            }
++            if (tensor_name.find("ssm_out.weight") != std::string::npos) {
++                return {d_group};
++            }
++            if (tensor_name.find("ssm_norm") != std::string::npos) {
++                return {1};
++            }
++            GGML_ASSERT(segments.size() == 1);
++            return {n_hgrp}; // ssm_a, ssm_d, ssm_dt.bias
++        }
+         if (is_glm5_next && hparams.is_recr(il)) {
+             // KDA, each device holds whole heads
+             const int64_t head_dim        = hparams.n_embd_head_kda;
+@@ -999,7 +1095,7 @@ struct ggml_backend_meta_split_state llama_meta_device_get_split_state(const str
+             if (std::regex_match(tensor_name, pattern_spgb_cache)) {
+                 return std::vector<int64_t>(segments.size(), granularity_qkv / head_dim);
+             }
+-        } else {
++        } else if (hparams.n_head_kv(il) > 0) { // layers without attention (Nemotron-H FFN blocks) have no heads: n_gqa == 0 divides by zero
+             // regular attention
+             const uint32_t n_gqa    = n_head_shared_kv > 0 ? n_head_shared_kv : hparams.n_gqa(il);
+             const uint32_t n_embd_q = n_gqa * hparams.n_embd_head_k(il);
