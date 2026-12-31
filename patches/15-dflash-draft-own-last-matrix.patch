@@ -1,0 +1,131 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 99a50b14c..0cfa84e78 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1692,12 +1692,29 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+     std::vector<std::mt19937> dflash2_rng;
+     std::vector<int64_t>      dflash2_seed;
+ 
++    // LLAMA_DFLASH_BACKOFF=F (0 < F < 1, default off). A running mean of the accepted share of the drafts below F
++    // pauses drafting for 4 rounds, then one round probes; every failed probe doubles the pause (up to 64 rounds).
++    struct backoff_info {
++        float  mean   = 1.0f;
++        int32_t n_last = 0; // length of the last draft
++        int32_t n_skip = 0; // rounds left without a draft
++        int32_t n_wait = 4; // length of the next pause
++    };
++    std::vector<backoff_info> backoff;
++    float  backoff_thold = 0.0f;
++    size_t backoff_n_skipped = 0;
++
+     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
+         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
+     {
+         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
+         dflash2_rng.resize(n_seq);
+         dflash2_seed.assign(n_seq, -1);
++        backoff.resize(n_seq);
++        if (const char * env = std::getenv("LLAMA_DFLASH_BACKOFF")) {
++            backoff_thold = std::min(0.99f, std::max(0.0f, (float) atof(env)));
++            LOG_INF("%s: - backoff below an accepted share of %.2f\n", __func__, backoff_thold);
++        }
+ 
+         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
+         init({
+@@ -1712,6 +1729,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+             // reseed per request rather than per round, or two identical requests differ
+             dflash2_seed[seq_id] = -1;
++            backoff[seq_id] = backoff_info();
+         }
+ 
+         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+@@ -1733,6 +1751,13 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                 continue;
+             }
+ 
++            backoff[seq_id].n_last = 0;
++            if (backoff[seq_id].n_skip > 0) {
++                backoff[seq_id].n_skip--;
++                backoff_n_skipped++;
++                continue;
++            }
++
+             common_sampler_reset(smpls[seq_id].get());
+ 
+             const int32_t n = (int32_t) dp.pos0;
+@@ -1842,6 +1867,26 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                     dp.result_q->clear();
+                 }
+             }
++            backoff[seq_id].n_last = (int32_t) result.size();
++        }
++    }
++
++    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
++        if (is_other || backoff_thold <= 0.0f || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
++            return;
++        }
++        auto & b = backoff[seq_id];
++        if (b.n_last <= 0) {
++            return;
++        }
++        b.mean = 0.75f*b.mean + 0.25f*(float) n_accepted/(float) b.n_last;
++        b.n_last = 0;
++        if (b.mean < backoff_thold) {
++            b.n_skip = b.n_wait;
++            b.n_wait = std::min(64, 2*b.n_wait);
++            b.mean   = backoff_thold; // the round after the pause decides
++        } else if ((float) n_accepted > 0.0f) {
++            b.n_wait = 4;
+         }
+     }
+ };
+diff --git a/src/models/dflash.cpp b/src/models/dflash.cpp
+index 547640ff3..c0f412850 100644
+--- a/src/models/dflash.cpp
++++ b/src/models/dflash.cpp
+@@ -1,5 +1,9 @@
+ #include "models.h"
+ 
++#include <map>
++#include <mutex>
++#include <vector>
++
+ #include "llama-impl.h"
+ #include "llama-kv-cache.h"
+ #include "llama-kv-cache-iswa.h"
+@@ -311,6 +315,33 @@ ggml_tensor * llama_model_dflash::get_lm_head(const llm_graph_context & g, const
+     const auto * model_other = llama_get_model(g.cparams.ctx_other);
+ 
+     GGML_ASSERT(model_other->output != nullptr && "DFlash draft requires the target model's output projection");
++    // LLAMA_DFLASH_OWN_HEAD=1 gives the draft a whole copy of the target's output projection on its own device(s).
++    // With -sm tensor the target's is split by rows, so its logits are split too and the selector's top_k cannot run on them
++    // (ggml-backend-meta: per-row op on an axis-0 split). The target keeps its split and its speed. The copy lives until exit.
++    static const bool own_head = getenv("LLAMA_DFLASH_OWN_HEAD") != nullptr && atoi(getenv("LLAMA_DFLASH_OWN_HEAD")) != 0;
++    if (own_head && !model.devices.empty()) {
++        static std::mutex mutex;
++        static std::map<std::pair<const llama_model *, const ggml_tensor *>, ggml_tensor *> copies;
++        std::lock_guard<std::mutex> lock(mutex);
++        ggml_tensor *& copy = copies[{&model, model_other->output}];
++        if (copy == nullptr) {
++            const ggml_tensor * src = model_other->output;
++            ggml_init_params ip = { 4*ggml_tensor_overhead(), nullptr, true };
++            ggml_context * ctx = ggml_init(ip);
++            GGML_ASSERT(ctx != nullptr);
++            ggml_tensor * t = ggml_new_tensor(ctx, src->type, GGML_MAX_DIMS, src->ne);
++            ggml_set_name(t, "dflash.lm_head.copy"); // no pattern of the split matches this name: whole on every device
++            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, ggml_backend_dev_buffer_type(model.devices[0].dev));
++            GGML_ASSERT(buf != nullptr && "no memory for the draft's copy of the output projection");
++            ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
++            std::vector<uint8_t> data(ggml_nbytes(src));
++            ggml_backend_tensor_get(src, data.data(), 0, data.size());
++            ggml_backend_tensor_set(t, data.data(), 0, data.size());
++            LLAMA_LOG_INFO("%s: the draft has its own copy of the target's output projection (%.1f MiB per device)\n", __func__, data.size()/1048576.0);
++            copy = t;
++        }
++        return copy;
++    }
+     return model_other->output;
+ }
+ 
